@@ -80,7 +80,7 @@ ignore_missing_imports = true
 
 # The strict flags above are aimed at the module that gets shipped. Test
 # functions are uniformly `def test_x(monkeypatch)` returning None, and
-# annotating all ~130 of them would add noise without catching anything.
+# annotating every one of them would add noise without catching anything.
 [[tool.mypy.overrides]]
 module = ["test_youtube_downloader"]
 disallow_untyped_defs = false

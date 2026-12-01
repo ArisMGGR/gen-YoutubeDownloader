@@ -258,6 +258,34 @@ def test_stops_after_first_attempt_on_non_retryable_error(tmp_path, monkeypatch)
     assert calls == [None]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        DownloadError("Unable to download webpage: name resolution failed"),
+        OSError(28, "No space left on device"),
+    ],
+)
+def test_a_non_retryable_failure_on_youtube_is_not_retried(
+    tmp_path, monkeypatch, error
+):
+    """One attempt, on exactly the host where the ladder walks.
+
+    The tests above use a bare "URL", which is not YouTube, so the ladder is a
+    single attempt there whether or not download() stops after a failure no
+    client switch can fix. On a YouTube URL either missing stop re-ran the
+    request three more times - a whole re-download when the failure comes
+    after the fetch.
+    """
+    calls = []
+
+    def fails(client):
+        raise error
+
+    _install_fake_ydl(monkeypatch, fails, calls)
+    assert yd.download([YT], tmp_path) == 1
+    assert calls == [None]
+
+
 def test_success_on_a_later_client_clears_the_error(tmp_path, monkeypatch):
     calls = []
 
@@ -284,6 +312,21 @@ def test_forced_client_is_not_retried(tmp_path, monkeypatch):
     _install_fake_ydl(monkeypatch, always_403, calls)
     assert yd.download([YT], tmp_path, client="tv") == 1
     assert calls == ["tv"]
+
+
+def test_the_fallback_ladder_is_the_one_the_readme_names():
+    """The ladder's contents, spelled out, and the README sentence listing them.
+
+    Every ladder test reads yd.FALLBACK_CLIENTS for its expectation, so a
+    client dropped from the list shortened the expectation with it and the
+    suite stayed green - while the README went on promising a retry the tool
+    no longer made.
+    """
+    assert yd.FALLBACK_CLIENTS == ["android", "web_safari", "tv"]
+    readme = Path(__file__).resolve().parent.parent / "README.md"
+    text = " ".join(readme.read_text(encoding="utf-8").split())
+    listed = ", ".join(f"`{client}`" for client in yd.FALLBACK_CLIENTS)
+    assert f"retries with alternate clients ({listed})" in text
 
 
 def test_a_youtu_be_link_walks_the_ladder(tmp_path, monkeypatch):
@@ -433,7 +476,13 @@ def _stub_xdg_user_dir(monkeypatch, tmp_path, *, stdout=None, exc=None):
     subprocess branch entirely - so this helper is what puts it under test.
     """
     monkeypatch.delenv("XDG_DOWNLOAD_DIR", raising=False)
-    monkeypatch.setattr(yd.shutil, "which", lambda name: "/usr/bin/xdg-user-dir")
+    # Answers for that one name only, so the name the lookup asks for is pinned:
+    # a stub that answered anything passed with the command's name misspelt.
+    monkeypatch.setattr(
+        yd.shutil,
+        "which",
+        lambda name: "/usr/bin/xdg-user-dir" if name == "xdg-user-dir" else None,
+    )
     # Nothing should reach the user-dirs.dirs fallback unless the command
     # declined to answer, so point it at a directory that does not exist.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "nonexistent"))
@@ -748,6 +797,8 @@ def test_a_word_after_a_quoted_value_is_not_part_of_it(monkeypatch, tmp_path):
     [
         # The unquoted half of the rule above: whitespace ends it too.
         ("XDG_DOWNLOAD_DIR=$HOME/Downloads trailing", "Downloads"),
+        # Any whitespace, not just a space: a tab before a comment ends it.
+        ("XDG_DOWNLOAD_DIR=$HOME/Downloads\t# note", "Downloads"),
         # ...unless a backslash escapes it, which keeps the word whole.
         ("XDG_DOWNLOAD_DIR=$HOME/My\\ Videos", "My Videos"),
     ],
@@ -835,6 +886,26 @@ def test_a_backslash_inside_single_quotes_is_literal(monkeypatch, tmp_path):
     assert yd._xdg_downloads_dir() == Path(abs_lit + 'x\\"y')
 
 
+def test_an_escaped_backslash_inside_double_quotes_is_one_backslash():
+    """Inside double quotes a backslash escapes another backslash, as in the shell.
+
+    The escaped-quote half of this rule had a test; the backslash half did
+    not, so keeping both characters of "\\\\" - a different directory from the
+    one the shell sourcing the file resolves - passed the whole suite.
+    """
+    assert yd._config_value('"/home/u/a\\\\b"') == ("/home/u/a\\b", True)
+
+
+def test_a_tail_after_the_closing_quote_ends_at_whitespace():
+    """Text glued to the closing quote joins the word; whitespace still ends it.
+
+    `"/home/u/a"b # note` is the word /home/u/ab followed by a comment, as the
+    shell reads it. Appending the whole tail kept " # note" in the path - a
+    different directory that mkdir() would create - and passed the suite.
+    """
+    assert yd._config_value('"/home/u/a"b # note') == ("/home/u/ab", True)
+
+
 def test_a_byte_order_mark_does_not_hide_the_first_entry(monkeypatch, tmp_path):
     """Regression: a BOM survived utf-8 decoding and defeated startswith().
 
@@ -856,6 +927,33 @@ def test_default_download_dir_falls_back_to_home(monkeypatch, tmp_path):
     monkeypatch.setattr(yd, "_xdg_downloads_dir", lambda: None)
     monkeypatch.setattr(yd.Path, "home", staticmethod(lambda: tmp_path))
     assert yd.default_download_dir() == tmp_path / "Downloads"
+
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [
+        ("win32", "FromWindows"),
+        ("linux", "FromXdg"),
+        # macOS keeps the folder at ~/Downloads and consults neither lookup,
+        # so an XDG setting left over in the environment is not followed.
+        ("darwin", "home/Downloads"),
+    ],
+)
+def test_default_download_dir_asks_the_platform_lookup(
+    monkeypatch, tmp_path, platform, expected
+):
+    """The platform's own answer wins over ~/Downloads.
+
+    Every other test either stubs the lookup to None or asserts only that the
+    result is absolute, which ~/Downloads also is - so skipping either lookup
+    passed the suite while a relocated Downloads folder or an XDG setting,
+    which the README says the tool follows, was silently ignored.
+    """
+    monkeypatch.setattr(yd.sys, "platform", platform)
+    monkeypatch.setattr(yd, "_windows_downloads_dir", lambda: tmp_path / "FromWindows")
+    monkeypatch.setattr(yd, "_xdg_downloads_dir", lambda: tmp_path / "FromXdg")
+    monkeypatch.setattr(yd.Path, "home", staticmethod(lambda: tmp_path / "home"))
+    assert yd.default_download_dir() == tmp_path / expected
 
 
 @pytest.mark.skipif(
@@ -1060,6 +1158,63 @@ def test_progress_hook_renders_progress_and_closes_on_finish(capsys):
     assert captured.err == ""
 
 
+def test_progress_line_is_flushed_as_it_is_drawn(monkeypatch):
+    """The progress write carries no newline, so it has to flush itself.
+
+    A terminal's stdout is line-buffered: without the flush the "\\r  42.0%"
+    line sits in the buffer until something else ends the line, and the user
+    watches nothing at all for the length of the download. capsys cannot see
+    the difference - the text arrives either way - so count the flushes.
+    """
+
+    class CountsFlushes(io.StringIO):
+        flushes = 0
+
+        def flush(self):
+            self.flushes += 1
+            super().flush()
+
+    stream = CountsFlushes()
+    monkeypatch.setattr(sys, "stdout", stream)
+    yd.ProgressReporter().hook({"status": "downloading", "_percent_str": " 42.0%"})
+    assert "42.0%" in stream.getvalue()
+    assert stream.flushes >= 1, "progress line was written but not flushed"
+
+
+def test_progress_line_puts_speed_and_eta_in_their_own_places(capsys):
+    """The speed follows "at" and the ETA follows "ETA", not the other way.
+
+    Every other progress test leaves both fields at "?", or checks only that
+    the percentage and the word "ETA" appear, so a line reading
+    "at 00:05, ETA 00:05" - the ETA printed where the speed belongs - passed.
+    """
+    yd.ProgressReporter().hook(
+        {
+            "status": "downloading",
+            "_percent_str": " 20.0%",
+            "_speed_str": " 953.67KiB/s",
+            "_eta_str": "00:05",
+        }
+    )
+    assert "20.0% at 953.67KiB/s, ETA 00:05" in capsys.readouterr().out
+
+
+def test_progress_line_is_redrawn_in_place(capsys):
+    """Each update starts with a carriage return, so it overwrites the last.
+
+    The line carries no newline, so the "\\r" is all that sends the cursor
+    back to the start of it. Without one every update was appended to the
+    one before, a single line growing for the length of the download, and
+    every other progress test looks only for text inside the line.
+    """
+    reporter = yd.ProgressReporter()
+    reporter.hook({"status": "downloading", "_percent_str": " 41.0%"})
+    reporter.hook({"status": "downloading", "_percent_str": " 42.0%"})
+    out = capsys.readouterr().out
+    assert out.startswith("\r")
+    assert out.count("\r") == 2
+
+
 def test_progress_hook_never_names_a_file(capsys):
     """Regression: this hook fires per stream and knows only temp names.
 
@@ -1227,6 +1382,23 @@ def test_default_output_dir_is_resolved_lazily(monkeypatch, tmp_path):
     assert captured["output_dir"] == tmp_path / "Downloads"
 
 
+def test_an_explicit_output_dir_skips_the_downloads_lookup(monkeypatch, tmp_path):
+    """-o is the way out when there is no default, so it must not ask for one.
+
+    default_download_dir() raises where no home directory can be found, and
+    its message says to name a directory with -o. Looking the default up
+    anyway, before -o is consulted, turned that advice into the same error
+    again - and every test passing -o left the lookup free to succeed.
+    """
+
+    def no_default():
+        raise yd.DownloaderError("Cannot determine your home directory")
+
+    monkeypatch.setattr(yd, "default_download_dir", no_default)
+    captured = _run_main(monkeypatch, ["URL", "-o", str(tmp_path / "Here")])
+    assert captured["output_dir"] == tmp_path / "Here"
+
+
 def test_empty_output_dir_is_rejected(monkeypatch, capsys):
     """Regression: `-o ""` used to parse to Path(".") and land in the CWD.
 
@@ -1317,6 +1489,29 @@ def test_no_home_directory_is_a_message_not_a_traceback(monkeypatch):
     assert excinfo.value.code != 0
 
 
+def test_the_xdg_lookup_runs_without_a_home_directory(monkeypatch, tmp_path):
+    """No home at all: the lookup answers None, or the variable if one is set.
+
+    The test above stubs _xdg_downloads_dir() out, so its own no-home path -
+    no ~/.config to read, nothing to compare an answer against - ran nowhere.
+    Building the config path from a missing home raised TypeError, which no
+    handler names; and with no home to compare against, an absolute value is
+    still an answer.
+    """
+
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(yd.Path, "home", staticmethod(no_home))
+    monkeypatch.setattr(yd.shutil, "which", lambda name: None)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("XDG_DOWNLOAD_DIR", raising=False)
+    assert yd._xdg_downloads_dir() is None
+
+    monkeypatch.setenv("XDG_DOWNLOAD_DIR", str(tmp_path / "Elsewhere"))
+    assert yd._xdg_downloads_dir() == tmp_path / "Elsewhere"
+
+
 def test_an_unresolvable_home_makes_a_configured_value_unset(monkeypatch):
     """_absolute_or_none() must fall back rather than raise, like its callers.
 
@@ -1338,6 +1533,32 @@ def test_quality_with_audio_only_warns(monkeypatch, capsys):
 
 def test_quality_without_audio_only_does_not_warn(monkeypatch, capsys):
     _run_main(monkeypatch, ["URL", "-q", "720"])
+    assert "--quality is ignored" not in capsys.readouterr().err
+
+
+def test_quality_audio_and_subtitle_flags_reach_download(monkeypatch, tmp_path):
+    """-q, -a and -s are handed to download(), not just parsed.
+
+    The tests above check only the warning _run() prints from the parsed
+    arguments, so passing a default in place of any of the three left the
+    suite green while the flag silently did nothing: -a downloaded the video,
+    -q was ignored, -s fetched no subtitles.
+    """
+    captured = _run_main(
+        monkeypatch, ["URL", "-q", "720", "-a", "-s", "-o", str(tmp_path)]
+    )
+    assert captured["quality"] == "720"
+    assert captured["audio_only"] is True
+    assert captured["subtitles"] is True
+
+
+def test_audio_only_without_quality_does_not_warn(monkeypatch, capsys):
+    """Plain -a names no -q, so there is no --quality to call ignored.
+
+    Warning on audio_only alone passed every other test, and every -a run
+    then told the user a flag they never typed was being ignored.
+    """
+    _run_main(monkeypatch, ["URL", "-a"])
     assert "--quality is ignored" not in capsys.readouterr().err
 
 
@@ -1382,6 +1603,63 @@ def test_unknown_client_is_rejected(monkeypatch, capsys):
         yd.main()
     assert excinfo.value.code == 2
     assert "invalid choice: 'ios'" in capsys.readouterr().err
+    assert calls == []
+
+
+def test_a_quality_outside_the_listed_choices_is_rejected(monkeypatch, capsys):
+    """-q takes the heights the README lists, and argparse refuses the rest.
+
+    The same shape as the -c test above, for the other option with a fixed
+    list: without the choices a mistyped `-q 999` was accepted and passed on
+    as a cap, and nothing in the suite asked for it to be refused.
+    """
+    calls = _record_download(monkeypatch)
+    _pretend_terminal(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["youtube_downloader.py", "URL", "-q", "999"])
+    with pytest.raises(SystemExit) as excinfo:
+        yd.main()
+    assert excinfo.value.code == 2
+    assert "invalid choice: '999'" in capsys.readouterr().err
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "quality", ["best", "2160", "1440", "1080", "720", "480", "360"]
+)
+def test_every_quality_the_readme_lists_is_accepted(monkeypatch, tmp_path, quality):
+    """Each value in README's -q row parses and reaches download() as typed.
+
+    The test above pins that a value outside the list is refused, and the
+    others pass 720 alone, so a height dropped from the choices left the
+    suite green while the README went on offering it and `-q 1440` exited 2.
+    The values are spelled out here and looked up in the README row, so
+    neither list can lose one quietly.
+    """
+    readme = Path(__file__).resolve().parent.parent / "README.md"
+    row = next(
+        line
+        for line in readme.read_text(encoding="utf-8").splitlines()
+        if line.startswith("| `-q`, `--quality`")
+    )
+    assert f"`{quality}`" in row
+    captured = _run_main(monkeypatch, ["URL", "-q", quality, "-o", str(tmp_path)])
+    assert captured["quality"] == quality
+
+
+def test_a_run_with_no_url_is_a_usage_error(monkeypatch, capsys):
+    """At least one URL is required; none is argparse's error, not a success.
+
+    With the positional made optional, a bare `youtube-downloader` called
+    download() with nothing to do and reported "All downloads completed." -
+    and every test here passes a URL, so none of them could tell.
+    """
+    calls = _record_download(monkeypatch)
+    _pretend_terminal(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["youtube_downloader.py"])
+    with pytest.raises(SystemExit) as excinfo:
+        yd.main()
+    assert excinfo.value.code == 2
+    assert "the following arguments are required: urls" in capsys.readouterr().err
     assert calls == []
 
 
@@ -1510,6 +1788,48 @@ def test_cap_warning_fires_for_every_url_in_a_batch(tmp_path, monkeypatch, capsy
         assert url in err
 
 
+def test_cap_warning_starts_on_its_own_line(tmp_path, monkeypatch):
+    """The cap warner runs after the reporter, so the progress line is closed.
+
+    Both streams go to one buffer, as they share one terminal. Registered
+    ahead of the reporter, the warner wrote its stderr line while the
+    progress line on stdout was still open, and the warning was appended to
+    it; nothing else in the suite looked at the order of the two hooks.
+    """
+    monkeypatch.setattr(yd.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+
+    class ProgressThenOverCapYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def download(self, urls):
+            for hook in self.opts["progress_hooks"]:
+                hook({"status": "downloading", "_percent_str": " 42.0%"})
+            for hook in self.opts["progress_hooks"]:
+                hook({"status": "finished", "info_dict": {"height": 1080}})
+            return 0
+
+    monkeypatch.setattr(
+        yd,
+        "yt_dlp",
+        types.SimpleNamespace(YoutubeDL=ProgressThenOverCapYDL, utils=yt_dlp.utils),
+    )
+    terminal = _TerminalStringIO()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    monkeypatch.setattr(sys, "stderr", terminal)
+
+    assert yd.download(["URL"], tmp_path, quality="360") == 0
+    assert "42.0% at ?, ETA ?   \nWarning: URL: no format at or below 360p" in (
+        terminal.getvalue()
+    )
+
+
 def test_failure_message_starts_on_its_own_line(tmp_path, monkeypatch, capsys):
     """yt-dlp does not signal "error" on every path, so close the line here."""
     calls = []
@@ -1604,6 +1924,24 @@ def test_audio_only_without_ffmpeg_reports_install_help(tmp_path, monkeypatch):
         assert hint in message
 
 
+def test_the_ffmpeg_check_looks_for_ffmpeg(tmp_path, monkeypatch):
+    """The program looked up on PATH is "ffmpeg", by that name.
+
+    Every other stub of shutil.which answers whatever it is asked, so a
+    misspelt name passed the suite while every user with ffmpeg installed was
+    told it was missing: single-file formats only, and --audio-only refused.
+    Audio-only is the mode that cannot proceed without it, so it shows both
+    answers.
+    """
+    calls = []
+    _install_fake_ydl(monkeypatch, lambda client: 0, calls)
+    monkeypatch.setattr(
+        yd.shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+    )
+    assert yd.download(["URL"], tmp_path, audio_only=True) == 0
+    assert calls == [None]
+
+
 def test_setup_errors_reach_the_user_as_a_message_not_a_traceback(monkeypatch):
     """main() must turn DownloaderError into the exit sys.exit() used to give.
 
@@ -1667,6 +2005,59 @@ def test_video_mode_has_no_postprocessor_and_merges_to_mp4(tmp_path, monkeypatch
     opts = _captured_opts(tmp_path, monkeypatch)
     assert "postprocessors" not in opts
     assert opts["merge_output_format"] == "mp4"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "have_ffmpeg", "expected"),
+    [
+        (
+            {"quality": "720"},
+            True,
+            "bestvideo[height<=720]+bestaudio/best[height<=720]"
+            "/bestvideo+bestaudio/best",
+        ),
+        ({"audio_only": True}, True, "bestaudio/best"),
+        ({}, False, "best"),
+        ({"quality": "720"}, False, "best[height<=720]/best"),
+    ],
+)
+def test_the_format_selector_reaches_yt_dlp(
+    tmp_path, monkeypatch, kwargs, have_ffmpeg, expected
+):
+    """The selector built from -q, -a and the ffmpeg check is the one passed on.
+
+    build_format_selector() is tested on its own, and so is what _run() hands
+    to download() - but nothing read the "format" option download() gives
+    yt-dlp. A constant there passed the whole suite while -q capped nothing,
+    -a fetched the video as well, and a machine without ffmpeg was asked for
+    streams it cannot merge. One case per argument, each with a selector no
+    other combination produces.
+    """
+    seen = {}
+
+    class RecordingYDL:
+        def __init__(self, opts):
+            seen.update(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def download(self, urls):
+            return 0
+
+    monkeypatch.setattr(
+        yd,
+        "yt_dlp",
+        types.SimpleNamespace(YoutubeDL=RecordingYDL, utils=yt_dlp.utils),
+    )
+    monkeypatch.setattr(
+        yd.shutil, "which", lambda name: "/usr/bin/ffmpeg" if have_ffmpeg else None
+    )
+    assert yd.download(["URL"], tmp_path, **kwargs) == 0
+    assert seen["format"] == expected
 
 
 def test_outtmpl_writes_into_the_requested_output_directory(tmp_path, monkeypatch):
@@ -1811,6 +2202,30 @@ def test_a_nul_in_the_output_directory_is_a_message_not_a_valueerror(
     assert calls == []
 
 
+def test_an_unusable_output_directory_names_the_os_reason(tmp_path, monkeypatch):
+    """mkdir()'s OSError reaches the user with its reason, not just the path.
+
+    "Cannot use output directory 'X'" alone does not say whether X is
+    read-only, a file, or on a missing drive; the strerror is the only part
+    of the message that does, and dropping it passed the whole suite.
+    """
+    monkeypatch.setattr(yd.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+    calls = []
+    _install_fake_ydl(monkeypatch, lambda client: 0, calls)
+
+    def refuse(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(yd.Path, "mkdir", refuse)
+    target = tmp_path / "locked"
+    with pytest.raises(yd.DownloaderError) as excinfo:
+        yd.download(["URL"], target)
+    assert str(excinfo.value) == (
+        f"Cannot use output directory '{target}': Permission denied"
+    )
+    assert calls == []
+
+
 def test_an_over_long_quality_is_rejected_as_a_message(tmp_path):
     """Regression: int() refuses decimal strings past its digit limit.
 
@@ -1945,6 +2360,30 @@ def test_version_string_survives_an_uninstalled_checkout(monkeypatch):
     assert "source checkout" in text
     # The other two are still known, and are the ones that actually matter.
     assert f"yt-dlp {yt_dlp.version.__version__}" in text
+
+
+def test_version_string_looks_up_this_projects_distribution(monkeypatch):
+    """The name asked of importlib.metadata is the one pyproject.toml declares.
+
+    A wrong name is not an error: the lookup fails, the except clause answers
+    "unknown (source checkout)", and every installed user's --version line -
+    the one the bug report template asks for - loses this tool's version.
+    Nothing else here could tell, because that fallback is a valid answer.
+    """
+    import importlib.metadata
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    declared = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["name"]
+    asked = []
+
+    def records(name):
+        asked.append(name)
+        return "9.9.9"
+
+    monkeypatch.setattr(importlib.metadata, "version", records)
+    assert yd.version_string().startswith("youtube-downloader 9.9.9 ")
+    assert asked == [declared]
 
 
 @pytest.mark.parametrize("flag", ["-V", "--version"])
@@ -2086,6 +2525,11 @@ def test_absolute_or_none_expands_vars_and_user(monkeypatch, tmp_path):
         # A trailing slash before the query, which yt-dlp also accepts; only
         # the rstrip("/") of the path makes it match "/watch".
         "https://www.youtube.com/watch/?v=abc123",
+        # Regression: yt-dlp spells the watch page "(watch|movie)(_popup)?
+        # (.php)?", and only "/watch" and "/watch_popup" were accepted here.
+        "https://www.youtube.com/movie?v=abc123",
+        "https://www.youtube.com/watch.php?v=abc123",
+        "https://www.youtube.com/movie_popup.php?v=abc123",
         # Regression: a channel's own "/live" page is the one video currently
         # streaming there - yt-dlp's tab extractor redirects to it - and each
         # of these was refused as "a channel".
@@ -2101,6 +2545,32 @@ def test_absolute_or_none_expands_vars_and_user(monkeypatch, tmp_path):
 )
 def test_single_video_urls_are_accepted(url):
     assert yd.single_video_problem(url) is None
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        # yt-dlp's YoutubeIE reads "v=" from a "#!" or "#" fragment, and
+        # follows a "#/" anchor redirect to the URL inside it.
+        ("https://www.youtube.com/watch#!v=dQw4w9WgXcQ", None),
+        ("https://www.youtube.com/watch#v=dQw4w9WgXcQ", None),
+        ("https://www.youtube.com/#/watch?v=dQw4w9WgXcQ", None),
+        ("https://www.youtube.com/user/Name#/watch?v=dQw4w9WgXcQ", None),
+        # The redirect target is classified like any URL: a playlist is
+        # still refused, and a fragment without "v=" changes nothing.
+        ("https://www.youtube.com/#/playlist?list=PL123", "a playlist"),
+        ("https://www.youtube.com/watch#t=30", "not a single video"),
+        ("https://www.youtube.com/@handle#about", "a channel"),
+        # A URL that is already one video stays one video whatever "#/..."
+        # follows it, as it does for yt-dlp.
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQ#/", None),
+        ("https://www.youtube.com/watch?v=dQw4w9WgXcQ#/playlist?list=PL1", None),
+        ("https://www.youtube.com/shorts/dQw4w9WgXcQ#/x", None),
+        ("youtube.com/watch?v=dQw4w9WgXcQ#/x", None),
+    ],
+)
+def test_a_video_id_in_the_fragment_is_one_video(url, expected):
+    assert yd.single_video_problem(url) == expected
 
 
 @pytest.mark.parametrize(
@@ -2129,6 +2599,15 @@ def test_single_video_urls_are_accepted(url):
         # The bare root is a video only when it carries "v=" (tested above).
         ("https://www.youtube.com/", "not a single video"),
         ("https://www.youtube.com/watch_popup", "not a single video"),
+        # One refused URL per non-www host this tool classifies. The accepted
+        # cases above cannot pin these hosts: an unknown host is accepted too.
+        ("https://m.youtube.com/playlist?list=PL123", "a playlist"),
+        ("https://music.youtube.com/playlist?list=PL123", "a playlist"),
+        ("https://gaming.youtube.com/@handle", "a channel"),
+        (
+            "https://www.youtube-nocookie.com/embed/videoseries?list=PL123",
+            "a playlist",
+        ),
     ],
 )
 def test_multi_video_urls_are_named_and_rejected(url, expected):
@@ -2521,6 +3000,78 @@ def test_a_redirected_stderr_is_refused_even_with_a_terminal_stdout(
     assert calls == []
 
 
+@pytest.mark.parametrize("missing", ["stdout", "stderr"])
+def test_a_missing_stream_is_refused_like_a_redirected_one(monkeypatch, missing):
+    """No stream at all - pythonw, or a descriptor closed with `>&-` - is no terminal.
+
+    The other refusal tests pass a stream that answers isatty() False, so
+    treating a None stream as a terminal passed them all, and the run then
+    went ahead with its output going nowhere.
+    """
+    calls = _record_download(monkeypatch)
+    _pretend_terminal(monkeypatch)
+    monkeypatch.setattr(sys, missing, None)
+    monkeypatch.setattr(sys, "argv", ["youtube-downloader", "URL"])
+    with pytest.raises(SystemExit) as excinfo:
+        yd.main()
+    assert excinfo.value.code == 2
+    assert calls == []
+
+
+def test_a_stream_without_isatty_is_refused_not_a_traceback(monkeypatch):
+    """A stdout replaced by an object with no isatty() at all is no terminal.
+
+    Some wrappers a library installs over sys.stdout implement write() and
+    flush() only. Asking one isatty() raises AttributeError, which must count
+    as "not a terminal" and end in the documented exit 2, not a traceback.
+    """
+
+    class _NoIsatty:
+        def write(self, text):
+            return len(text)
+
+        def flush(self):
+            pass
+
+    calls = _record_download(monkeypatch)
+    _pretend_terminal(monkeypatch)
+    monkeypatch.setattr(sys, "stdout", _NoIsatty())
+    monkeypatch.setattr(sys, "argv", ["youtube-downloader", "URL"])
+    with pytest.raises(SystemExit) as excinfo:
+        yd.main()
+    assert excinfo.value.code == 2
+    assert calls == []
+
+
+def test_a_closed_stderr_still_refuses_with_status_2(monkeypatch):
+    """The refusal is written to stderr, and stderr may be the closed pipe.
+
+    `youtube-downloader URL 2>&1 | true` leaves both streams non-terminal and
+    the reader gone, so the refusal's own write raises. The guard must swallow
+    that and still exit 2, as README documents for every refused run; letting
+    the BrokenPipeError out reached main()'s pipe handler, which exits 1.
+    """
+
+    class _ClosedPipe(io.StringIO):
+        def isatty(self):
+            return False
+
+        def write(self, text):
+            raise BrokenPipeError("Broken pipe")
+
+        def flush(self):
+            raise BrokenPipeError("Broken pipe")
+
+    calls = _record_download(monkeypatch)
+    monkeypatch.setattr(sys, "stdout", _ClosedPipe())
+    monkeypatch.setattr(sys, "stderr", _ClosedPipe())
+    monkeypatch.setattr(sys, "argv", ["youtube-downloader", "URL"])
+    with pytest.raises(SystemExit) as excinfo:
+        yd.main()
+    assert excinfo.value.code == 2
+    assert calls == []
+
+
 def test_two_terminals_let_the_run_proceed(monkeypatch, capsys):
     calls = _record_download(monkeypatch)
     _pretend_terminal(monkeypatch)
@@ -2567,6 +3118,45 @@ def test_importing_the_module_does_not_run_the_guard():
     )
     assert proc.returncode == 0, proc.stderr
     assert "must be run directly in a terminal" not in proc.stderr
+
+
+def test_a_pipe_error_on_substituted_streams_leaves_the_real_fds_alone():
+    """_discard_pending_output() redirects only a stream that is still real.
+
+    Proved in a child process, because the observable is the process's own
+    fd 1 and fd 2: with sys.stdout and sys.stderr replaced (as a host that
+    embeds main() or a test runner does), a closed pipe reaching main() must
+    not dup2 the real descriptors at devnull. Under pytest's own capture a
+    lost descriptor is invisible, so the child writes to fd 1 and fd 2 after
+    main() returns and the parent checks that both writes arrived.
+    """
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    script = (
+        "import io, os, sys\n"
+        "sys.dont_write_bytecode = True\n"
+        f"sys.path.insert(0, {str(root)!r})\n"
+        "import youtube_downloader as yd\n"
+        "def broken():\n"
+        "    raise yd._OwnWritePipeError(32, 'Broken pipe')\n"
+        "yd._run = broken\n"
+        "sys.stdout, sys.stderr = io.StringIO(), io.StringIO()\n"
+        "try:\n"
+        "    yd.main()\n"
+        "except SystemExit as exc:\n"
+        "    code = exc.code\n"
+        "os.write(1, b'fd1 still open ' + str(code).encode())\n"
+        "os.write(2, b'fd2 still open')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == b"fd1 still open 1"
+    assert proc.stderr == b"fd2 still open"
 
 
 # --------------------------------------------------------------------------
@@ -2877,6 +3467,43 @@ def test_an_unencodable_title_is_not_reported_as_a_failed_download(
     assert "[id].mp4" in out
 
 
+def test_an_unencodable_failure_line_does_not_abort_the_batch(monkeypatch, tmp_path):
+    """stderr is made tolerant too, not only stdout.
+
+    The "Failed to download ..." line carries yt-dlp's message, which carries
+    the video title, and it is printed to stderr outside download()'s try. On
+    a stream that cannot hold the title it raised there, main() answered with
+    the PYTHONIOENCODING message, and every later URL was abandoned. The test
+    above covers only stdout, so making stdout alone tolerant passed it.
+    """
+    calls = []
+
+    def private_on_first_url(client):
+        if len(calls) == 1:
+            raise DownloadError("ERROR: [x] abc: 'テスト' is private")
+
+    _install_fake_ydl(monkeypatch, private_on_first_url, calls)
+    monkeypatch.setattr(yd.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+    err = io.TextIOWrapper(io.BytesIO(), encoding="latin-1")
+    _pretend_terminal(monkeypatch, err)
+    monkeypatch.setattr(sys, "stdout", _TerminalStringIO())
+    monkeypatch.setattr(sys, "stderr", err)
+    monkeypatch.setattr(
+        sys, "argv", ["youtube-downloader", "URL1", "URL2", "-o", str(tmp_path)]
+    )
+
+    with pytest.raises(SystemExit) as excinfo:
+        yd.main()
+    assert "1 download(s) failed" in str(excinfo.value)
+    assert "PYTHONIOENCODING" not in str(excinfo.value)
+    # URL2 still ran after URL1's failure line was printed.
+    assert calls == [None, None]
+    err.flush()
+    text = err.buffer.getvalue().decode("latin-1")
+    assert "Failed to download URL1" in text
+    assert "\\u30c6" in text
+
+
 def test_an_unencodable_url_is_a_message_not_a_traceback(monkeypatch, tmp_path):
     """The same failure where the stream cannot be made tolerant at all.
 
@@ -3165,6 +3792,30 @@ yd.main()
         stdout=subprocess.DEVNULL if stdout_to_devnull else subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_einval_off_windows_is_not_a_broken_pipe(monkeypatch, platform):
+    """EINVAL is the closed-pipe spelling on Windows only.
+
+    Elsewhere a closed pipe raises BrokenPipeError itself, so an EINVAL from a
+    write means what it says and must reach the caller as a plain OSError -
+    not be swallowed by main()'s pipe handler as a silent exit 1.
+    """
+    import errno
+
+    class Refuses:
+        def write(self, text):
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(sys, "platform", platform)
+    with pytest.raises(OSError) as excinfo:
+        yd._print("x", file=Refuses())
+    assert not isinstance(excinfo.value, BrokenPipeError)
+    assert excinfo.value.errno == errno.EINVAL
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="EINVAL is the Windows spelling")

@@ -722,8 +722,18 @@ _VIDEO_PATH_PREFIXES = ("/shorts/", "/embed/", "/e/", "/live/", "/v/", "/clip/")
 
 # Paths that carry the video id in the "v" query parameter rather than in the
 # path: the usual watch page, the pop-out player, and the bare root, all of
-# which yt-dlp's extractor accepts as "/?v=VIDEO_ID" style URLs.
-_WATCH_PATHS = ("/watch", "/watch_popup", "/")
+# which yt-dlp's extractor accepts as "/?v=VIDEO_ID" style URLs. The extractor
+# spells the page "(watch|movie)(_popup)?(.php)?", so every combination is
+# listed: "/movie?v=..." and "/watch.php?v=..." are one video each too.
+_WATCH_PATHS = (
+    "/",
+    *(
+        f"/{page}{popup}{php}"
+        for page in ("watch", "movie")
+        for popup in ("", "_popup")
+        for php in ("", ".php")
+    ),
+)
 
 # "/embed/videoseries?list=..." is the one /embed/ URL that is a playlist
 # rather than a video, so the id segment alone does not settle it.
@@ -832,12 +842,26 @@ def single_video_problem(url: str) -> str | None:
     if host not in _YOUTUBE_HOSTS:
         return None
 
+    # yt-dlp's extractor follows an anchor redirect, "ANYTHING#/watch?v=ID",
+    # to the URL in the fragment - but only where the URL before the "#" is
+    # not already one video: "watch?v=ID#/" and "/shorts/ID#/x" are that
+    # video, whatever the fragment says.
+    if parsed.fragment.startswith("/"):
+        if single_video_problem(parsed._replace(fragment="").geturl()) is None:
+            return None
+        return single_video_problem(f"https://{host}{parsed.fragment}")
+
     query = urllib.parse.parse_qs(parsed.query)
 
     if path in _WATCH_PATHS:
         # "&list=..." alongside "v=..." is fine - noplaylist does cover that
         # case, and it is the one URL shape where it works.
         if query.get("v", [""])[0]:
+            return None
+        # The extractor also takes "v=" from the fragment: the old
+        # "watch#!v=ID" and "watch#v=ID" links are one video each.
+        fragment = urllib.parse.parse_qs(parsed.fragment.removeprefix("!"))
+        if fragment.get("v", [""])[0]:
             return None
         return _describe_youtube_target(path, query)
 
