@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import queue
 import sys
 import types
 from pathlib import Path
@@ -18,6 +19,16 @@ import yt_dlp
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import youtube_downloader as yd
+
+# The GUI module imports tkinter, which some Python builds leave out (many
+# Linux distributions ship it as a separate package). Without it only the
+# GUI tests are skipped; the rest of the suite still runs.
+try:
+    import youtube_gui
+except ImportError:
+    youtube_gui = None  # type: ignore[assignment]
+
+needs_tk = pytest.mark.skipif(youtube_gui is None, reason="tkinter is not available")
 
 DownloadError = yt_dlp.utils.DownloadError
 
@@ -4112,3 +4123,294 @@ def test_only_this_tools_own_encoding_error_is_tagged():
 
     with pytest.raises(yd._OwnWriteEncodeError):
         yd._print("テ", file=AsciiStream())
+
+
+# --- GUI -------------------------------------------------------------------
+# Only the pieces that need no display: the progress arithmetic and the
+# worker that turns download()'s outcome into a message for the window.
+
+
+@needs_tk
+def test_gui_fraction_for_a_single_stream():
+    d = {"downloaded_bytes": 25, "total_bytes": 100, "info_dict": {}}
+    assert youtube_gui.overall_fraction(d) == 0.25
+
+
+@needs_tk
+def test_gui_fraction_uses_the_estimate_and_is_clamped():
+    d = {"downloaded_bytes": 150, "total_bytes_estimate": 100}
+    assert youtube_gui.overall_fraction(d) == 1.0
+
+
+@needs_tk
+def test_gui_fraction_is_unknown_without_sizes():
+    assert youtube_gui.overall_fraction({"downloaded_bytes": 10}) is None
+    assert youtube_gui.overall_fraction({}) is None
+
+
+def _stream_event(format_id, done):
+    # The shape real yt-dlp sends: each stream's info_dict carries that
+    # stream's own format_id and no "requested_formats" (YoutubeDL deletes it
+    # from the per-stream copy), so the bar can only show one stream at a time.
+    return {
+        "status": "downloading",
+        "downloaded_bytes": done,
+        "total_bytes": 100,
+        "info_dict": {"format_id": format_id},
+    }
+
+
+_STREAM_FINISHED = {"status": "finished"}
+
+
+def _gui_events_for(progress, tmp_path, monkeypatch):
+    """What run_download() posts when download() fires `progress` in order."""
+
+    def fake_download(urls, output_dir, progress_hooks, **kwargs):
+        for d in progress:
+            for hook in progress_hooks:
+                hook(d)
+        return 0
+
+    monkeypatch.setattr(youtube_gui.yd, "download", fake_download)
+    monkeypatch.setattr(youtube_gui.yd, "default_download_dir", lambda: tmp_path)
+    events: queue.Queue = queue.Queue()
+    youtube_gui.run_download("https://youtu.be/abcdefghijk", events)
+    return _drain(events)
+
+
+@needs_tk
+def test_gui_worker_numbers_each_stream_of_a_merged_download(tmp_path, monkeypatch):
+    progress = [
+        _stream_event("399", 50),
+        _stream_event("399", 100),
+        _STREAM_FINISHED,
+        _stream_event("251", 50),
+    ]
+    assert _gui_events_for(progress, tmp_path, monkeypatch) == [
+        ("progress", 0.5),
+        ("progress", 1.0),
+        ("status", "Processing..."),
+        ("part", 2),
+        ("progress", 0.5),
+        ("done", "Download complete."),
+    ]
+
+
+@needs_tk
+def test_gui_worker_does_not_count_a_client_retry_as_a_new_part(tmp_path, monkeypatch):
+    # The first client fails part-way through the only stream (no "finished"),
+    # and the retry on another client picks a different format for it.
+    progress = [_stream_event("18", 30), _stream_event("22", 30)]
+    assert _gui_events_for(progress, tmp_path, monkeypatch) == [
+        ("progress", 0.3),
+        ("progress", 0.3),
+        ("done", "Download complete."),
+    ]
+
+
+@needs_tk
+def test_gui_worker_restarts_the_part_count_when_a_retry_starts_over(
+    tmp_path, monkeypatch
+):
+    # The video stream finished, the audio failed part-way, and the retry on
+    # another client starts the video over from its first stream.
+    progress = [
+        _stream_event("399", 100),
+        _STREAM_FINISHED,
+        _stream_event("251", 40),
+        _stream_event("137", 10),
+    ]
+    assert _gui_events_for(progress, tmp_path, monkeypatch) == [
+        ("progress", 1.0),
+        ("status", "Processing..."),
+        ("part", 2),
+        ("progress", 0.4),
+        ("part", 1),
+        ("progress", 0.1),
+        ("done", "Download complete."),
+    ]
+
+
+@needs_tk
+def test_gui_worker_passes_on_download_warnings(tmp_path, monkeypatch):
+    def fake_download(urls, output_dir, progress_hooks, **kwargs):
+        print(
+            "Warning: ffmpeg not found - falling back to single-file formats.\n"
+            "Quality may be limited (usually 720p max).",
+            file=sys.stderr,
+        )
+        print("Warning: No supported JavaScript runtime", file=sys.stderr)
+        print(f"Downloaded: {tmp_path / 'clip.mp4'}")
+        return 0
+
+    monkeypatch.setattr(youtube_gui.yd, "download", fake_download)
+    monkeypatch.setattr(youtube_gui.yd, "default_download_dir", lambda: tmp_path)
+    events: queue.Queue = queue.Queue()
+    youtube_gui.run_download("https://youtu.be/abcdefghijk", events)
+    assert _drain(events) == [
+        (
+            "warnings",
+            [
+                "ffmpeg not found - falling back to single-file formats.",
+                "No supported JavaScript runtime",
+            ],
+        ),
+        ("done", str(tmp_path / "clip.mp4")),
+    ]
+
+
+def _drain(events):
+    items = []
+    while True:
+        try:
+            items.append(events.get_nowait())
+        except queue.Empty:
+            return items
+
+
+@needs_tk
+def test_gui_worker_reports_the_saved_file(tmp_path, monkeypatch):
+    def fake_download(urls, output_dir, progress_hooks, **kwargs):
+        for hook in progress_hooks:
+            hook({"status": "downloading", "downloaded_bytes": 1, "total_bytes": 2})
+        print(f"Downloaded: {tmp_path / 'clip.mp4'}")
+        return 0
+
+    monkeypatch.setattr(youtube_gui.yd, "download", fake_download)
+    monkeypatch.setattr(youtube_gui.yd, "default_download_dir", lambda: tmp_path)
+    events: queue.Queue = queue.Queue()
+    youtube_gui.run_download("https://youtu.be/abcdefghijk", events)
+    assert _drain(events) == [("progress", 0.5), ("done", str(tmp_path / "clip.mp4"))]
+
+
+@needs_tk
+def test_gui_worker_reports_a_failed_download(tmp_path, monkeypatch):
+    def fake_download(urls, output_dir, progress_hooks, **kwargs):
+        print(f"Failed to download {urls[0]}: HTTP Error 403", file=sys.stderr)
+        return 1
+
+    monkeypatch.setattr(youtube_gui.yd, "download", fake_download)
+    monkeypatch.setattr(youtube_gui.yd, "default_download_dir", lambda: tmp_path)
+    events: queue.Queue = queue.Queue()
+    youtube_gui.run_download("https://youtu.be/abcdefghijk", events)
+    assert _drain(events) == [("error", "https://youtu.be/abcdefghijk: HTTP Error 403")]
+
+
+@needs_tk
+def test_gui_worker_reports_a_usage_error(tmp_path, monkeypatch):
+    def fake_download(urls, output_dir, progress_hooks, **kwargs):
+        raise yd.DownloaderError("This tool downloads one video at a time")
+
+    monkeypatch.setattr(youtube_gui.yd, "download", fake_download)
+    monkeypatch.setattr(youtube_gui.yd, "default_download_dir", lambda: tmp_path)
+    events: queue.Queue = queue.Queue()
+    youtube_gui.run_download("https://www.youtube.com/@someone", events)
+    assert _drain(events) == [("error", "This tool downloads one video at a time")]
+
+
+@needs_tk
+def test_gui_worker_says_processing_after_a_stream_finishes(tmp_path, monkeypatch):
+    # The merge or MP3 extraction runs after the last "finished" event; the
+    # status must say so instead of sitting on "Downloading... 100%".
+    def fake_download(urls, output_dir, progress_hooks, **kwargs):
+        for hook in progress_hooks:
+            hook({"status": "finished"})
+        return 0
+
+    monkeypatch.setattr(youtube_gui.yd, "download", fake_download)
+    monkeypatch.setattr(youtube_gui.yd, "default_download_dir", lambda: tmp_path)
+    events: queue.Queue = queue.Queue()
+    youtube_gui.run_download("https://youtu.be/abcdefghijk", events)
+    assert _drain(events) == [
+        ("status", "Processing..."),
+        ("done", "Download complete."),
+    ]
+
+
+@needs_tk
+def test_gui_worker_reports_an_unexpected_exception(tmp_path, monkeypatch):
+    # Anything download() raises must end in an "error" message; a worker that
+    # dies silently leaves the window stuck in "downloading" for good.
+    def fake_download(urls, output_dir, progress_hooks, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(youtube_gui.yd, "download", fake_download)
+    monkeypatch.setattr(youtube_gui.yd, "default_download_dir", lambda: tmp_path)
+    events: queue.Queue = queue.Queue()
+    youtube_gui.run_download("https://youtu.be/abcdefghijk", events)
+    assert _drain(events) == [("error", "Unexpected error: boom")]
+
+
+@needs_tk
+def test_gui_worker_saves_to_the_default_download_dir(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_download(urls, output_dir, progress_hooks, **kwargs):
+        seen.append(output_dir)
+        return 0
+
+    downloads = tmp_path / "Relocated Downloads"
+    monkeypatch.setattr(youtube_gui.yd, "download", fake_download)
+    monkeypatch.setattr(youtube_gui.yd, "default_download_dir", lambda: downloads)
+    youtube_gui.run_download("https://youtu.be/abcdefghijk", queue.Queue())
+    assert seen == [downloads]
+
+
+def test_download_calls_extra_progress_hooks(tmp_path, monkeypatch):
+    seen = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def download(self, urls):
+            for hook in self.opts["progress_hooks"]:
+                hook({"status": "finished"})
+
+    monkeypatch.setattr(yd.yt_dlp, "YoutubeDL", FakeYDL)
+    failures = yd.download(
+        ["https://example.com/v"], tmp_path, progress_hooks=[seen.append]
+    )
+    assert failures == 0
+    assert seen == [{"status": "finished"}]
+
+
+@needs_tk
+def test_gui_quality_list_matches_the_cli():
+    assert list(youtube_gui.QUALITY_OPTIONS.values()) == yd.QUALITY_CHOICES
+    assert youtube_gui.QUALITY_OPTIONS["Best"] == "best"
+    assert youtube_gui.QUALITY_OPTIONS["1080p"] == "1080"
+
+
+@needs_tk
+@pytest.mark.parametrize(
+    ("quality", "audio_only", "expected"),
+    [
+        ("720", False, ("720", False)),
+        ("best", False, ("best", False)),
+        # Audio-only takes no quality, whatever the (disabled) list still says.
+        ("720", True, ("best", True)),
+    ],
+)
+def test_gui_worker_passes_the_chosen_options(
+    tmp_path, monkeypatch, quality, audio_only, expected
+):
+    seen = []
+
+    def fake_download(urls, output_dir, progress_hooks, quality, audio_only):
+        seen.append((quality, audio_only))
+        return 0
+
+    monkeypatch.setattr(youtube_gui.yd, "download", fake_download)
+    monkeypatch.setattr(youtube_gui.yd, "default_download_dir", lambda: tmp_path)
+    youtube_gui.run_download(
+        "https://youtu.be/abcdefghijk", queue.Queue(), quality, audio_only
+    )
+    assert seen == [expected]

@@ -45,12 +45,15 @@ dev = ["mypy>=1.10", "pytest>=7.0", "ruff>=0.4"]
 [project.scripts]
 youtube-downloader = "youtube_downloader:main"
 
+[project.gui-scripts]
+youtube-downloader-gui = "youtube_gui:main"
+
 [project.urls]
 Homepage = "https://github.com/ArisMGGR/gen-YoutubeDownloader"
 Issues = "https://github.com/ArisMGGR/gen-YoutubeDownloader/issues"
 
 [tool.setuptools]
-py-modules = ["youtube_downloader"]
+py-modules = ["youtube_downloader", "youtube_gui"]
 
 # Every cache the check suite writes lives under tests/, so a run leaves the
 # repository root untouched. tests/conftest.py does the same for bytecode.
@@ -59,7 +62,7 @@ testpaths = ["tests"]
 cache_dir = "tests/.pytest_cache"
 
 [tool.mypy]
-files = ["youtube_downloader.py", "tests"]
+files = ["youtube_downloader.py", "youtube_gui.py", "tools", "tests"]
 cache_dir = "tests/.mypy_cache"
 python_version = "3.11"
 disallow_untyped_defs = true

@@ -477,6 +477,11 @@ def default_download_dir() -> Path:
     return home / "Downloads"
 
 
+# The values -q accepts, and the GUI's quality list: "best", or a maximum
+# video height in pixels.
+QUALITY_CHOICES = ["best", "2160", "1440", "1080", "720", "480", "360"]
+
+
 def build_format_selector(quality: str, audio_only: bool, have_ffmpeg: bool) -> str:
     """Translate CLI quality options into a yt-dlp format selector."""
     if audio_only:
@@ -936,10 +941,15 @@ def download(
     audio_only: bool = False,
     subtitles: bool = False,
     client: str | None = None,
+    progress_hooks: Sequence[Callable[[dict[str, Any]], None]] = (),
 ) -> int:
     """Download one or more videos. Returns the number of failures.
 
     A leading "~" in output_dir is expanded, as the CLI does for -o.
+
+    `progress_hooks` are extra yt-dlp progress hooks, called after this
+    tool's own for every event of every URL - the GUI uses one to drive its
+    progress bar.
 
     Raises DownloaderError for a problem that stops the run before any
     download is attempted; main() prints it and exits non-zero.
@@ -1152,6 +1162,7 @@ def download(
             # Registered after the reporter, so the progress line is already
             # closed by the time the warning prints.
             hooks.append(make_height_cap_warner(cap_height, url))
+        hooks.extend(progress_hooks)
         url_opts = dict(
             opts,
             progress_hooks=hooks,
@@ -1353,7 +1364,7 @@ def _run() -> None:
         "-q",
         "--quality",
         default="best",
-        choices=["best", "2160", "1440", "1080", "720", "480", "360"],
+        choices=QUALITY_CHOICES,
         help="Preferred maximum video resolution (default: best). If no format "
         "fits the cap, the best available is downloaded instead and a "
         "warning is printed. Ignored with --audio-only",
