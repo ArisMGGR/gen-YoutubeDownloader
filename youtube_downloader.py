@@ -477,6 +477,11 @@ def default_download_dir() -> Path:
     return home / "Downloads"
 
 
+# The values -q accepts, and the GUI's quality list: "best", or a maximum
+# video height in pixels.
+QUALITY_CHOICES = ["best", "2160", "1440", "1080", "720", "480", "360"]
+
+
 def build_format_selector(quality: str, audio_only: bool, have_ffmpeg: bool) -> str:
     """Translate CLI quality options into a yt-dlp format selector."""
     if audio_only:
@@ -722,8 +727,18 @@ _VIDEO_PATH_PREFIXES = ("/shorts/", "/embed/", "/e/", "/live/", "/v/", "/clip/")
 
 # Paths that carry the video id in the "v" query parameter rather than in the
 # path: the usual watch page, the pop-out player, and the bare root, all of
-# which yt-dlp's extractor accepts as "/?v=VIDEO_ID" style URLs.
-_WATCH_PATHS = ("/watch", "/watch_popup", "/")
+# which yt-dlp's extractor accepts as "/?v=VIDEO_ID" style URLs. The extractor
+# spells the page "(watch|movie)(_popup)?(.php)?", so every combination is
+# listed: "/movie?v=..." and "/watch.php?v=..." are one video each too.
+_WATCH_PATHS = (
+    "/",
+    *(
+        f"/{page}{popup}{php}"
+        for page in ("watch", "movie")
+        for popup in ("", "_popup")
+        for php in ("", ".php")
+    ),
+)
 
 # "/embed/videoseries?list=..." is the one /embed/ URL that is a playlist
 # rather than a video, so the id segment alone does not settle it.
@@ -832,12 +847,26 @@ def single_video_problem(url: str) -> str | None:
     if host not in _YOUTUBE_HOSTS:
         return None
 
+    # yt-dlp's extractor follows an anchor redirect, "ANYTHING#/watch?v=ID",
+    # to the URL in the fragment - but only where the URL before the "#" is
+    # not already one video: "watch?v=ID#/" and "/shorts/ID#/x" are that
+    # video, whatever the fragment says.
+    if parsed.fragment.startswith("/"):
+        if single_video_problem(parsed._replace(fragment="").geturl()) is None:
+            return None
+        return single_video_problem(f"https://{host}{parsed.fragment}")
+
     query = urllib.parse.parse_qs(parsed.query)
 
     if path in _WATCH_PATHS:
         # "&list=..." alongside "v=..." is fine - noplaylist does cover that
         # case, and it is the one URL shape where it works.
         if query.get("v", [""])[0]:
+            return None
+        # The extractor also takes "v=" from the fragment: the old
+        # "watch#!v=ID" and "watch#v=ID" links are one video each.
+        fragment = urllib.parse.parse_qs(parsed.fragment.removeprefix("!"))
+        if fragment.get("v", [""])[0]:
             return None
         return _describe_youtube_target(path, query)
 
@@ -912,10 +941,15 @@ def download(
     audio_only: bool = False,
     subtitles: bool = False,
     client: str | None = None,
+    progress_hooks: Sequence[Callable[[dict[str, Any]], None]] = (),
 ) -> int:
     """Download one or more videos. Returns the number of failures.
 
     A leading "~" in output_dir is expanded, as the CLI does for -o.
+
+    `progress_hooks` are extra yt-dlp progress hooks, called after this
+    tool's own for every event of every URL - the GUI uses one to drive its
+    progress bar.
 
     Raises DownloaderError for a problem that stops the run before any
     download is attempted; main() prints it and exits non-zero.
@@ -1128,6 +1162,7 @@ def download(
             # Registered after the reporter, so the progress line is already
             # closed by the time the warning prints.
             hooks.append(make_height_cap_warner(cap_height, url))
+        hooks.extend(progress_hooks)
         url_opts = dict(
             opts,
             progress_hooks=hooks,
@@ -1329,7 +1364,7 @@ def _run() -> None:
         "-q",
         "--quality",
         default="best",
-        choices=["best", "2160", "1440", "1080", "720", "480", "360"],
+        choices=QUALITY_CHOICES,
         help="Preferred maximum video resolution (default: best). If no format "
         "fits the cap, the best available is downloaded instead and a "
         "warning is printed. Ignored with --audio-only",

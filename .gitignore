@@ -69,3 +69,7 @@ desktop.ini
 /tests/LOG.md
 /tests/VERIFY.md
 /tests/PASSES.md
+
+# Windows shortcuts (install-program makes one on the desktop; one copied into
+# the checkout holds absolute paths for that one PC).
+*.lnk
