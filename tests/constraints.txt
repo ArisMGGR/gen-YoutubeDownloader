@@ -14,7 +14,7 @@
 # lists "/tests" as a second directory: Dependabot does not recurse.
 #
 # yt-dlp is here because YouTube changes break it constantly.
-yt-dlp==2026.8.19
+yt-dlp==2026.11.23
 
 # ruff, pytest and mypy are here because CI runs `ruff format --check`, whose
 # output changes between ruff releases: 0.16 began formatting Markdown, for

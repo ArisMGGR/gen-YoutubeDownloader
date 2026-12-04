@@ -37,7 +37,12 @@ classifiers = [
 # unlock most YouTube formats. Plain "yt-dlp" leaves them out, and even with
 # Deno installed yt-dlp then falls back to a client that serves fewer formats.
 # Deno itself is a separate install, documented in the README beside ffmpeg.
-dependencies = ["yt-dlp[default]>=2025.3.21"]
+#
+# 2026.11.23 is the floor because earlier releases fail the challenge on newer
+# YouTube players ("a.addOnDisposeCallback is not a function", yt-dlp#18123),
+# which leaves only a few formats; that release switched the solver to the tv
+# player variant.
+dependencies = ["yt-dlp[default]>=2026.11.23"]
 
 [project.optional-dependencies]
 dev = ["mypy>=1.10", "pytest>=7.0", "ruff>=0.4"]

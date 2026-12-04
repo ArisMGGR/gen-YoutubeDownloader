@@ -15,7 +15,9 @@ body:
       label: Versions
       description: >-
         Output of `youtube-downloader --version`. That one line carries this
-        tool's version, the yt-dlp version, and the Python version.
+        tool's version, the yt-dlp version, and the Python version. Set up
+        with install-program.bat? The command is not on your PATH; run
+        `venv\Scripts\youtube-downloader --version` from your checkout folder.
       placeholder: "youtube-downloader X.Y.Z (yt-dlp YYYY.MM.DD, Python 3.X.Y)"
     validations:
       required: true
@@ -32,7 +34,10 @@ body:
     id: command
     attributes:
       label: Command you ran
-      description: Please include the full command. Replace the video URL if it is private.
+      description: >-
+        Please include the full command. Replace the video URL if it is
+        private. Using the desktop window? Write "desktop window" and the
+        Quality and Audio only settings you chose.
       placeholder: "youtube-downloader URL -q 720"
     validations:
       required: true

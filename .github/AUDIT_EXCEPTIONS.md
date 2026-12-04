@@ -13,24 +13,29 @@ finding" line is not an entry; it is a dismissal.
 ## AX-01 — A GUID that looks like a leaked secret
 
 **Fires on:** `youtube_downloader.py`, `_DOWNLOADS_FOLDER_GUID =
-"{374DE290-123F-4565-9164-39C4925E467B}"`. Entropy-based secret scanners flag
+"{374DE290-123F-4565-9164-39C4925E467B}"`, and two GUIDs in
+`tools/make_shortcut.ps1`: `886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99` and
+`9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3`. Entropy-based secret scanners flag
 the shape.
 
-**Why it is fine:** that is the Windows KNOWNFOLDERID for the Downloads
+**Why it is fine:** the first is the Windows KNOWNFOLDERID for the Downloads
 folder. It is a public, documented, Microsoft-assigned constant — the same
 value in every Windows installation on earth — and it is passed to
-`SHGetKnownFolderPath` to ask the OS where Downloads lives. It grants nothing
-and identifies nobody.
+`SHGetKnownFolderPath` to ask the OS where Downloads lives. The other two are
+just as public: the interface ID of `IPropertyStore`, and the format ID of
+`PKEY_AppUserModel_ID` (property 5), which the shortcut helper uses to stamp
+the app's taskbar ID on the desktop shortcut. None of them grants anything or
+identifies anybody.
 
 **When this becomes a real finding:** if a GUID-shaped or key-shaped literal
-appears anywhere in this repository that is *not* this constant. Check the
-value against Microsoft's KNOWNFOLDERID list before assuming a new one is
-equally harmless.
+appears anywhere in this repository that is *not* one of these three. Check
+the value against Microsoft's published IDs (KNOWNFOLDERID, interface IDs,
+property keys) before assuming a new one is equally harmless.
 
 ## AX-02 — `yt-dlp` is deliberately not pinned for users
 
 **Fires on:** dependency scanners and reviewers who expect a lockfile.
-`pyproject.toml` declares `yt-dlp[default]>=2025.3.21` — an open upper bound — and
+`pyproject.toml` declares `yt-dlp[default]>=2026.11.23` — an open upper bound — and
 `requirements.txt` inherits it.
 
 **Why it is fine:** YouTube changes break yt-dlp regularly, and the documented
@@ -65,12 +70,16 @@ closed-pipe tests built on `_real_ydl_with_a_fake_site()` and
 `_spawn_real_download()` also run against the real yt-dlp and would likely
 fail alongside them.
 
-It has already happened once, which is why the floor is where it is. The floor
+It has already happened twice, which is why the floor is where it is. The floor
 is *not* just "old enough to work" — it is the version that satisfies every
-yt-dlp internal this repository touches, tests included. `2025.3.21` is the
-first release in which `yt_dlp/extractor/youtube` is a package rather than a
-single module, so it is the first in which
-`from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS` resolves. Raising
+yt-dlp internal this repository touches, tests included, and that still works
+against YouTube. `2025.3.21` is the first release in which
+`yt_dlp/extractor/youtube` is a package rather than a single module, so it is
+the first in which
+`from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS` resolves.
+`2026.11.23` is the current floor: earlier releases fail the challenge on newer
+YouTube players (yt-dlp#18123) and are left with only a few formats; the
+reason is recorded beside the dependency in `pyproject.toml`. Raising
 this floor is therefore a real change with a real reason, not paperwork: if you
 add an import of a yt-dlp internal, check it against the floor and raise the
 floor rather than assuming a recent release.

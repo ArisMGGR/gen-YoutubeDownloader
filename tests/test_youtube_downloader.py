@@ -2433,6 +2433,28 @@ def test_yt_dlp_is_required_with_its_default_extra():
     assert 'dependencies = ["yt-dlp[default]>=' in text
 
 
+def test_the_dev_pin_satisfies_the_declared_yt_dlp_floor():
+    """tests/constraints.txt must pin a yt-dlp that pyproject.toml accepts.
+
+    The development install applies the pin to `-e .[dev]`, so a pin below the
+    floor makes `pip install -r tests/requirements-dev.txt` fail outright with
+    ResolutionImpossible - and raising the floor alone does not show it.
+    """
+    import re
+
+    root = Path(__file__).resolve().parent.parent
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    constraints = (root / "tests" / "constraints.txt").read_text(encoding="utf-8")
+    floor = re.search(r'"yt-dlp\[default\]>=([0-9.]+)"', pyproject)
+    pin = re.search(r"^yt-dlp==([0-9.]+)$", constraints, re.MULTILINE)
+    assert floor and pin
+
+    def as_tuple(version: str) -> tuple[int, ...]:
+        return tuple(int(part) for part in version.split("."))
+
+    assert as_tuple(pin.group(1)) >= as_tuple(floor.group(1))
+
+
 def test_the_version_guard_is_reachable_on_3_8():
     """The module must compile under the 3.8 grammar, or its guard never runs.
 
@@ -4148,22 +4170,23 @@ def test_gui_fraction_is_unknown_without_sizes():
     assert youtube_gui.overall_fraction({}) is None
 
 
-def _stream_event(format_id, done):
+def _stream_event(format_id, done, vcodec="avc1"):
     # The shape real yt-dlp sends: each stream's info_dict carries that
-    # stream's own format_id and no "requested_formats" (YoutubeDL deletes it
-    # from the per-stream copy), so the bar can only show one stream at a time.
+    # stream's own format_id and codecs (vcodec "none" for an audio-only
+    # stream) and no "requested_formats" (YoutubeDL deletes it from the
+    # per-stream copy), so the bar can only show one stream at a time.
     return {
         "status": "downloading",
         "downloaded_bytes": done,
         "total_bytes": 100,
-        "info_dict": {"format_id": format_id},
+        "info_dict": {"format_id": format_id, "vcodec": vcodec},
     }
 
 
 _STREAM_FINISHED = {"status": "finished"}
 
 
-def _gui_events_for(progress, tmp_path, monkeypatch):
+def _gui_events_for(progress, tmp_path, monkeypatch, audio_only=False):
     """What run_download() posts when download() fires `progress` in order."""
 
     def fake_download(urls, output_dir, progress_hooks, **kwargs):
@@ -4175,7 +4198,9 @@ def _gui_events_for(progress, tmp_path, monkeypatch):
     monkeypatch.setattr(youtube_gui.yd, "download", fake_download)
     monkeypatch.setattr(youtube_gui.yd, "default_download_dir", lambda: tmp_path)
     events: queue.Queue = queue.Queue()
-    youtube_gui.run_download("https://youtu.be/abcdefghijk", events)
+    youtube_gui.run_download(
+        "https://youtu.be/abcdefghijk", events, audio_only=audio_only
+    )
     return _drain(events)
 
 
@@ -4185,7 +4210,7 @@ def test_gui_worker_numbers_each_stream_of_a_merged_download(tmp_path, monkeypat
         _stream_event("399", 50),
         _stream_event("399", 100),
         _STREAM_FINISHED,
-        _stream_event("251", 50),
+        _stream_event("251", 50, "none"),
     ]
     assert _gui_events_for(progress, tmp_path, monkeypatch) == [
         ("progress", 0.5),
@@ -4218,7 +4243,7 @@ def test_gui_worker_restarts_the_part_count_when_a_retry_starts_over(
     progress = [
         _stream_event("399", 100),
         _STREAM_FINISHED,
-        _stream_event("251", 40),
+        _stream_event("251", 40, "none"),
         _stream_event("137", 10),
     ]
     assert _gui_events_for(progress, tmp_path, monkeypatch) == [
@@ -4228,6 +4253,43 @@ def test_gui_worker_restarts_the_part_count_when_a_retry_starts_over(
         ("progress", 0.4),
         ("part", 1),
         ("progress", 0.1),
+        ("done", "Download complete."),
+    ]
+
+
+@needs_tk
+def test_gui_worker_restarts_at_part_1_after_a_finished_stream(tmp_path, monkeypatch):
+    # The video stream finished, the audio was rejected before sending any
+    # progress, and the retry on another client starts over with other
+    # formats. That is part 1 again and then part 2 - never "part 3".
+    progress = [
+        _stream_event("399", 100),
+        _STREAM_FINISHED,
+        _stream_event("137", 100),
+        _STREAM_FINISHED,
+        _stream_event("140", 50, "none"),
+    ]
+    assert _gui_events_for(progress, tmp_path, monkeypatch) == [
+        ("progress", 1.0),
+        ("status", "Processing..."),
+        ("progress", 1.0),
+        ("status", "Processing..."),
+        ("part", 2),
+        ("progress", 0.5),
+        ("done", "Download complete."),
+    ]
+
+
+@needs_tk
+def test_gui_worker_does_not_number_the_only_stream_of_an_audio_download(
+    tmp_path, monkeypatch
+):
+    # With "Audio only" ticked the one stream is audio (vcodec "none"); it is
+    # the whole download, not the second part of a merge.
+    progress = [_stream_event("251", 50, "none"), _STREAM_FINISHED]
+    assert _gui_events_for(progress, tmp_path, monkeypatch, audio_only=True) == [
+        ("progress", 0.5),
+        ("status", "Processing..."),
         ("done", "Download complete."),
     ]
 
@@ -4414,3 +4476,24 @@ def test_gui_worker_passes_the_chosen_options(
         "https://youtu.be/abcdefghijk", queue.Queue(), quality, audio_only
     )
     assert seen == [expected]
+
+
+@needs_tk
+def test_gui_puts_its_own_scripts_folder_first_on_path(tmp_path, monkeypatch):
+    # The desktop shortcut starts venv\Scripts\pythonw.exe without activating
+    # the venv; a Deno installed there must still be found ahead of any other.
+    scripts = tmp_path / "Scripts"
+    other = str(tmp_path / "elsewhere")
+    monkeypatch.setattr(youtube_gui.sys, "executable", str(scripts / "pythonw.exe"))
+    monkeypatch.setenv("PATH", other)
+    youtube_gui._put_own_scripts_on_path()
+    assert youtube_gui.os.environ["PATH"].split(youtube_gui.os.pathsep) == [
+        str(scripts),
+        other,
+    ]
+    # Already there: not added a second time.
+    youtube_gui._put_own_scripts_on_path()
+    assert youtube_gui.os.environ["PATH"].split(youtube_gui.os.pathsep) == [
+        str(scripts),
+        other,
+    ]

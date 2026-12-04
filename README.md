@@ -32,7 +32,7 @@ gives a working setup:
    missing (ffmpeg with `winget`, Deno into `venv/` with pip).
 3. **Shortcut**: offers a **YouTube Downloader** shortcut on your desktop.
 4. **Review**: shows what it will do. Nothing past `venv/` changes until you
-   confirm.
+   confirm - apart from Python itself, if you let step 1 install it.
 5. **Apply**: installs the chosen tools, creates the shortcut, and offers to
    start the app.
 

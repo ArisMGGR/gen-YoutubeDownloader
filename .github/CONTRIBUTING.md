@@ -1,6 +1,7 @@
 # Contributing
 
-Thanks for taking a look. This is a small, single-module tool; changes that
+Thanks for taking a look. This is a small tool - a command-line module and a
+desktop window over it (`youtube_downloader.py`, `youtube_gui.py`); changes that
 keep it small are the ones most likely to be merged.
 
 ## Before you open an issue

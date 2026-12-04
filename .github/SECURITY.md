@@ -2,7 +2,8 @@
 
 ## Supported versions
 
-This project is a single-file CLI with no release branches. Only the latest
+This project is a command-line tool and a desktop window (two modules) with no
+release branches. Only the latest
 commit on `main` is supported.
 
 ## Reporting a vulnerability

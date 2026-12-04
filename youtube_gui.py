@@ -60,8 +60,8 @@ def overall_fraction(d: dict[str, Any]) -> float | None:
     streams one after the other, and each one reports its own 0-100%. The
     event cannot say how many streams there are: yt-dlp removes
     "requested_formats" from the copy of info_dict each stream's download is
-    given. So the bar shows the current stream, and run_download() numbers
-    the streams instead ("part 2") so a refilling bar is not a restart.
+    given. So the bar shows the current stream, and run_download() labels
+    the audio stream instead ("part 2") so a refilling bar is not a restart.
 
     Returns None when the event carries no usable byte counts (a live stream,
     or a server that sends no Content-Length).
@@ -108,8 +108,8 @@ def run_download(
 ) -> None:
     """Download `url`, reporting to `events`. Runs on the worker thread.
 
-    Posts ("progress", fraction-or-None), and ("part", n) when a second or
-    later stream of the same video starts - or ("part", 1) when a retry on
+    Posts ("progress", fraction-or-None), and ("part", 2) when the audio
+    stream of a merged download starts - or ("part", 1) when a retry on
     another player client starts the video over. Then, if download() printed any,
     ("warnings", [message, ...]) - a missing ffmpeg, a quality cap that could
     not be met, a yt-dlp warning - and last exactly one of ("done", path) or
@@ -118,28 +118,25 @@ def run_download(
     reason for a failure and the warnings, and so nothing is written to a
     console that may not exist (pythonw).
     """
-    # A new format_id is the next part only once the previous stream has
-    # finished. One arriving while the current stream is unfinished means
-    # download() gave up on it and is retrying on another player client, which
-    # starts the video over from its first stream - and may pick other formats.
-    part = 0
-    stream: Any = None
-    stream_finished = True
+    # The part is read from the stream itself, not counted: the selector
+    # always asks for video first and audio second, so an audio-only stream
+    # (vcodec "none") in a video download is part 2 and anything else is
+    # part 1. A counter could not tell a retry on another player client, which
+    # starts the video over - possibly with other formats - from the next
+    # stream, and numbered a restarted video stream "part 2" or "part 3".
+    part = 1
 
     def hook(d: dict[str, Any]) -> None:
-        nonlocal part, stream, stream_finished
+        nonlocal part
         status = d.get("status")
         if status == "downloading":
-            format_id = (d.get("info_dict") or {}).get("format_id")
-            if part == 0 or format_id != stream:
-                previous = part
-                part = part + 1 if stream_finished else 1
-                stream, stream_finished = format_id, False
-                if part != previous and (part > 1 or previous > 1):
-                    events.put(("part", part))
+            vcodec = (d.get("info_dict") or {}).get("vcodec")
+            current = 2 if not audio_only and vcodec == "none" else 1
+            if current != part:
+                part = current
+                events.put(("part", part))
             events.put(("progress", overall_fraction(d)))
         elif status == "finished":
-            stream_finished = True
             events.put(("status", "Processing..."))
 
     out, err = io.StringIO(), io.StringIO()

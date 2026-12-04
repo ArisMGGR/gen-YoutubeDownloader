@@ -10,6 +10,7 @@ default for each (press Enter to accept it):
                  both optional; offers to install whichever is missing
   3. Shortcut  - a "YouTube Downloader" shortcut on your desktop
   4. Review    - shows the plan; nothing past venv\ is touched until you confirm
+                 (apart from Python itself, if you let step 1 install it)
   5. Apply     - installs the chosen tools, creates the shortcut, offers to
                  start the app
 
@@ -39,6 +40,8 @@ $ShortcutName = "$AppName.lnk"
 $AppId = 'ArisMGGR.YoutubeDownloader'
 $WingetPythonId = 'Python.Python.3.13'
 $WingetFfmpegId = 'Gyan.FFmpeg'
+# Set when step 1 installs Python with winget, so "Stopped" can say so.
+$installedPython = $false
 
 # --- Prompt helpers ----------------------------------------------------------
 function Say([string]$Text = '') { Write-Host $Text }
@@ -162,6 +165,7 @@ if ($venvInfo) {
             Die 'Python 3.11+ is required. Install it from https://www.python.org/downloads/ and re-run.'
         }
         & winget install --id $WingetPythonId --exact --scope user
+        $installedPython = $true
         Update-SessionPath
         $base = Find-Python
         if (-not $base) { Die 'Python still not found after installing. Open a new terminal and re-run this setup.' }
@@ -240,7 +244,11 @@ if (-not ($installFfmpeg -or $installDeno -or $makeShortcut)) {
 }
 Say ''
 if (-not (Confirm-Choice 'Go ahead?' 'Y')) {
-    Say 'Stopped. Nothing was changed apart from the Python environment (venv\).'
+    if ($installedPython) {
+        Say "Stopped. Nothing was changed apart from Python ($WingetPythonId, installed with winget) and the Python environment (venv\)."
+    } else {
+        Say 'Stopped. Nothing was changed apart from the Python environment (venv\).'
+    }
     exit 0
 }
 
